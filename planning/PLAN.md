@@ -454,3 +454,38 @@ The container is designed to deploy to AWS App Runner, Render, or any container 
 - Portfolio visualization: heatmap renders with correct colors, P&L chart has data points
 - AI chat (mocked): send a message, receive a response, trade execution appears inline
 - SSE resilience: disconnect and verify reconnection
+
+---
+
+## 13. Review Notes — Questions, Clarifications & Simplifications
+
+_Added during a documentation review. These are open items to resolve before or during the build; they do not change decisions already made (e.g. the completed market data component)._
+
+### Open questions / potential gaps
+
+1. **Chart historical data has no source.** §2 and §10 promise a "larger detailed chart" when a ticker is clicked, but the only price history described is SSE data accumulated on the frontend since page load (same source as the sparklines). On page reload this resets to empty. Decide one of: (a) the main chart is explicitly "since page load" like the sparklines, (b) the backend retains a rolling price buffer per ticker and exposes it (e.g. `GET /api/prices/{ticker}/history`), or (c) charts pull candles from Massive when that source is active. Recommend documenting (a) as the baseline to keep it simple.
+
+2. **Position tickers vs. watchlist for streaming.** §6 says SSE pushes "all tickers known to the system." Clarify that this set is the **union of watchlist tickers and position tickers**, so a ticker you still hold keeps streaming a live price after being removed from the watchlist (the positions table and portfolio value depend on it). Otherwise `DELETE /api/watchlist/{ticker}` on a held position leaves stale pricing.
+
+3. **Seed price for arbitrary added tickers.** The simulator seeds the 10 defaults with realistic prices. When a user (or the LLM, e.g. the `PYPL` example) adds a ticker outside that set, what starting price and GBM parameters does the simulator assign? Suggest a documented default (e.g. random seed in a plausible range, or a small built-in lookup table) and note the behavior when Massive returns no data for an unknown/invalid symbol.
+
+4. **Loading chat history.** `chat_messages` is persisted, but there is no `GET /api/chat` (or `/api/chat/history`) endpoint to restore the conversation when the page reloads. Either add one or state explicitly that chat history is not restored across reloads.
+
+5. **Realized P&L is not tracked.** The schema stores `avg_cost` and per-trade `price`, and the UI shows *unrealized* P&L, but nothing records realized gains/losses on sells. Confirm this is intentionally out of scope (recommended for simplicity) so no agent invents a schema for it.
+
+6. **SQLite concurrency.** Several writers coexist: manual trades, the 30s snapshot task, and chat-driven trades. Recommend documenting **WAL mode + a single connection or short-lived connections with retry** to avoid `database is locked` errors, since this isn't derivable from the schema alone.
+
+7. **Structured output support for `gpt-oss-120b` via Cerebras.** Confirm the OpenRouter → Cerebras path supports JSON-schema structured outputs for this model. If not guaranteed, document the fallback (JSON mode / prompt-enforced JSON + tolerant parsing) so the LLM integration degrades gracefully rather than failing.
+
+8. **`watchlist_changes.action` values.** The schema example shows only `"add"`. Enumerate the allowed values (presumably `"add"` and `"remove"`) explicitly in §9.
+
+9. **Live header total value.** §10 says the header portfolio value updates "live." Clarify that the frontend recomputes it locally from streamed prices × current positions between authoritative `GET /api/portfolio` calls, so agents don't expect a dedicated streaming endpoint for it.
+
+10. **Massive = Polygon.io?** §5 labels the key "Massive (Polygon.io)" while §6 calls it "Massive API." One sentence pinning down exactly which provider/endpoint is meant would remove ambiguity for anyone wiring it up.
+
+### Simplification opportunities
+
+- **Unbounded table growth.** `portfolio_snapshots` (every 30s), `trades`, and `chat_messages` grow forever. For a single-user sim this is likely fine — worth one explicit sentence saying retention/pruning is intentionally omitted, so it's a decision rather than an oversight.
+- **Unify sparkline and main-chart data.** Both derive from the same accumulated SSE stream; state that they share one frontend price buffer rather than maintaining two, if (1) resolves to the "since page load" baseline.
+- **`REAL` for money.** Floating-point `cash_balance`/`avg_cost` can accumulate rounding drift over many trades. Acceptable for a fake-money sim; noting it as a conscious trade-off preempts a "should this be integer cents?" question later.
+- **Snapshot cadence coupling.** The 30s snapshot task needs read access to the in-memory price cache. Confirm both the market-data task and the snapshot task live in the same process (they do, per the single-container design) so this is a direct function call, not another data path.
