@@ -1,21 +1,86 @@
 """Tests for MassiveDataSource (mocked)."""
 
+import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from app.market.cache import PriceCache
-from app.market.massive_client import MassiveDataSource
+from app.market.massive_client import MassiveDataSource, extract_price, extract_timestamp
 
 
-def _make_snapshot(ticker: str, price: float, timestamp_ms: int) -> MagicMock:
-    """Create a mock Massive snapshot object."""
-    snap = MagicMock()
-    snap.ticker = ticker
-    snap.last_trade = MagicMock()
-    snap.last_trade.price = price
-    snap.last_trade.timestamp = timestamp_ms
-    return snap
+def _bar(close: float | None) -> SimpleNamespace:
+    return SimpleNamespace(open=None, high=None, low=None, close=close, timestamp=None)
+
+
+def _make_snapshot(
+    ticker: str,
+    price: float | None = None,
+    sip_timestamp_ns: int | None = None,
+    minute_close: float | None = None,
+    minute_timestamp_ms: int | None = None,
+    day_close: float | None = None,
+    prev_day_close: float | None = None,
+) -> SimpleNamespace:
+    """Build a fake Massive TickerSnapshot with only the fields we read.
+
+    SimpleNamespace rather than MagicMock: auto-created mock attributes would
+    make every fallback branch look populated.
+    """
+    last_trade = None
+    if price is not None:
+        last_trade = SimpleNamespace(price=price, sip_timestamp=sip_timestamp_ns)
+
+    minute = _bar(minute_close)
+    minute.timestamp = minute_timestamp_ms
+
+    return SimpleNamespace(
+        ticker=ticker,
+        last_trade=last_trade,
+        min=minute,
+        day=_bar(day_close),
+        prev_day=_bar(prev_day_close),
+    )
+
+
+class TestPriceExtraction:
+    """Price and timestamp resolution across plan tiers."""
+
+    def test_prefers_last_trade(self):
+        snap = _make_snapshot(
+            "AAPL", price=190.50, minute_close=190.10, day_close=189.0, prev_day_close=188.0
+        )
+        assert extract_price(snap) == 190.50
+
+    def test_falls_back_to_minute_close(self):
+        """Starter and below have no trade-level data."""
+        snap = _make_snapshot("AAPL", minute_close=190.10, day_close=189.0, prev_day_close=188.0)
+        assert extract_price(snap) == 190.10
+
+    def test_falls_back_to_day_close(self):
+        snap = _make_snapshot("AAPL", day_close=189.0, prev_day_close=188.0)
+        assert extract_price(snap) == 189.0
+
+    def test_falls_back_to_prev_day_close(self):
+        """Basic tier is end-of-day only."""
+        snap = _make_snapshot("AAPL", prev_day_close=188.0)
+        assert extract_price(snap) == 188.0
+
+    def test_returns_none_when_nothing_available(self):
+        assert extract_price(_make_snapshot("AAPL")) is None
+
+    def test_timestamp_from_sip_nanoseconds(self):
+        snap = _make_snapshot("AAPL", price=190.50, sip_timestamp_ns=1707580800000000000)
+        assert extract_timestamp(snap) == 1707580800.0
+
+    def test_timestamp_from_minute_milliseconds(self):
+        snap = _make_snapshot("AAPL", minute_close=190.10, minute_timestamp_ms=1707580800000)
+        assert extract_timestamp(snap) == 1707580800.0
+
+    def test_timestamp_defaults_to_now(self):
+        snap = _make_snapshot("AAPL", prev_day_close=188.0)
+        assert extract_timestamp(snap) == pytest.approx(time.time(), abs=5)
 
 
 @pytest.mark.asyncio
@@ -34,8 +99,8 @@ class TestMassiveDataSource:
         source._client = MagicMock()  # Satisfy the _poll_once guard
 
         mock_snapshots = [
-            _make_snapshot("AAPL", 190.50, 1707580800000),
-            _make_snapshot("GOOGL", 175.25, 1707580800000),
+            _make_snapshot("AAPL", 190.50, 1707580800000000000),
+            _make_snapshot("GOOGL", 175.25, 1707580800000000000),
         ]
 
         with patch.object(source, "_fetch_snapshots", return_value=mock_snapshots):
@@ -55,10 +120,8 @@ class TestMassiveDataSource:
         source._tickers = ["AAPL", "BAD"]
         source._client = MagicMock()  # Satisfy the _poll_once guard
 
-        good_snap = _make_snapshot("AAPL", 190.50, 1707580800000)
-        bad_snap = MagicMock()
-        bad_snap.ticker = "BAD"
-        bad_snap.last_trade = None  # Will cause AttributeError
+        good_snap = _make_snapshot("AAPL", 190.50, 1707580800000000000)
+        bad_snap = _make_snapshot("BAD")  # No trade and no bar closes at all
 
         with patch.object(source, "_fetch_snapshots", return_value=[good_snap, bad_snap]):
             await source._poll_once()
@@ -84,7 +147,7 @@ class TestMassiveDataSource:
         assert cache.get_price("AAPL") is None  # No update happened
 
     async def test_timestamp_conversion(self):
-        """Test that timestamps are converted from milliseconds to seconds."""
+        """Test that trade timestamps are converted from nanoseconds to seconds."""
         cache = PriceCache()
         source = MassiveDataSource(
             api_key="test-key",
@@ -94,7 +157,7 @@ class TestMassiveDataSource:
         source._tickers = ["AAPL"]
         source._client = MagicMock()  # Satisfy the _poll_once guard
 
-        mock_snapshots = [_make_snapshot("AAPL", 190.50, 1707580800000)]
+        mock_snapshots = [_make_snapshot("AAPL", 190.50, 1707580800000000000)]
 
         with patch.object(source, "_fetch_snapshots", return_value=mock_snapshots):
             await source._poll_once()
@@ -189,7 +252,7 @@ class TestMassiveDataSource:
         cache = PriceCache()
         source = MassiveDataSource(api_key="test-key", price_cache=cache, poll_interval=60.0)
 
-        mock_snapshots = [_make_snapshot("AAPL", 190.50, 1707580800000)]
+        mock_snapshots = [_make_snapshot("AAPL", 190.50, 1707580800000000000)]
 
         with patch("app.market.massive_client.RESTClient"):
             with patch.object(source, "_fetch_snapshots", return_value=mock_snapshots):
