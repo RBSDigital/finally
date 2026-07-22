@@ -7,6 +7,19 @@ cd backend
 uv sync --extra dev   # Install all dependencies including test/lint tools
 ```
 
+### Working from a network share
+
+If the repo lives on a mounted volume (e.g. `/Volumes/Public/...`), `uv` cannot
+create `.venv` inside the project — copying dotfiles out of its cache fails with
+`Permission denied` (it dies on numpy's `.f2py_f2cmap`). Put the environment on
+a local disk instead:
+
+```bash
+export UV_PROJECT_ENVIRONMENT=/tmp/finally-venv
+uv sync --extra dev
+uv run --extra dev pytest
+```
+
 ## Market Data API
 
 The market data subsystem lives in `app/market/`. Use these imports:
